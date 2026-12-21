@@ -1,0 +1,91 @@
+name: Build NVForever 4-player
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: LootJunkieAzza/NVForever
+          ref: v0.10.1
+      - name: Apply the 4-player changes
+        shell: pwsh
+        run: |
+          # Run from the root of a v0.10.1 NVForever source checkout.
+          $ErrorActionPreference = 'Stop'
+          function Patch($file, $old, $new) {
+              $path = Join-Path (Get-Location) $file
+              $text = [IO.File]::ReadAllText($path)
+              if (-not $text.Contains($old)) { throw "Patch point not found in $file (wrong version or already patched)" }
+              [IO.File]::WriteAllText($path, $text.Replace($old, $new))
+              Write-Host "Patched $file"
+          }
+
+          # 1. XInput instead of Windows Gaming Input, which only works in the focused window.
+          Patch 'engine/vendor/gilrs/Cargo.toml' 'default = ["wgi"]' 'default = ["xinput"]'
+
+          # 2. Let the right stick turn the view in unfocused windows.
+          Patch 'engine/nvf-play/src/player.rs' 'without_focus || cursor.single()' 'without_focus || std::env::var_os("NVF_NUCLEUS").is_some() || cursor.single()'
+
+          # 3. No window frame, including after a load restarts the game.
+          Patch 'engine/nvforever/src/main.rs' 'title: "NVForever".into(),' 'title: "NVForever".into(), decorations: std::env::var_os("NVF_NUCLEUS").is_none(),'
+
+          # 4. Per-instance setup, read from nucleus.txt beside the exe.
+          $setup = @'
+              let mut args: Vec<String> = std::env::args().collect();
+              let player = std::env::current_exe().ok()
+                  .and_then(|e| std::fs::read_to_string(e.with_file_name("nucleus.txt")).ok())
+                  .and_then(|t| {
+                      let mut lines = t.lines();
+                      let n = lines.next()?.trim().parse::<u32>().ok()?;
+                      // This window's controller: XInput slot + 1, or 0 for none.
+                      std::env::set_var("NVF_PAD", lines.next().unwrap_or("0").trim());
+                      Some(n)
+                  });
+              // A load's restart inherits NVF_NUCLEUS and its arguments, so this runs once.
+              if let (Some(n), None) = (player, std::env::var_os("NVF_NUCLEUS")) {
+                  std::env::set_var("NVF_NUCLEUS", "1");
+                  std::env::set_var("NVF_COOP_ASK", "0");
+                  let mut home = fnv_install::EngineHome::default_root().expect("no NVForever home");
+                  if n > 1 {
+                      // Guests get their own home, seeded once from the main one.
+                      let own = home.with_file_name(format!("NVForever-Nucleus-P{n}"));
+                      std::fs::create_dir_all(own.join("saves")).expect("cannot make guest home");
+                      for name in ["NVForever.ini", "plugins.txt"] {
+                          if !own.join(name).exists() { let _ = std::fs::copy(home.join(name), own.join(name)); }
+                      }
+                      for f in std::fs::read_dir(home.join("saves")).into_iter().flatten().flatten() {
+                          let to = own.join("saves").join(f.file_name());
+                          if !to.exists() { let _ = std::fs::copy(f.path(), to); }
+                      }
+                      std::env::set_var("NVFOREVER_HOME", &own);
+                      home = own;
+                  }
+                  let newest = std::fs::read_dir(home.join("saves")).into_iter().flatten().flatten()
+                      .map(|f| f.path())
+                      .filter(|p| p.extension().is_some_and(|x| x == "nvfsave"))
+                      .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+                  args.push("--play".into());
+                  match newest {
+                      Some(save) => { args.push("--load".into()); args.push(save.to_string_lossy().into_owned()); }
+                      None => args.push("--menu".into()),
+                  }
+                  if n == 1 { args.push("--host".into()); args.push("47960".into()); }
+                  else { args.push("--join".into()); args.push("127.0.0.1:47960".into()); }
+              }
+              run_with_args(args)
+          '@
+          Patch 'engine/nvforever/src/main.rs' '    run_with_args(std::env::args().collect())' $setup
+
+          # 5. Each window listens only to its own controller.
+          $g = 'engine/vendor/gilrs/src/gamepad.rs'
+          Patch $g 'impl Gilrs {' 'fn nucleus_pad(id: usize) -> bool { std::env::var("NVF_PAD").ok().and_then(|v| v.parse::<usize>().ok()).map_or(true, |p| p == id + 1) } impl Gilrs {'
+          Patch $g 'self.next_event_inner(false, None)' 'loop { match self.next_event_inner(false, None) { Some(e) if !nucleus_pad(e.id.0) => continue, e => return e } }'
+          Patch $g 'if inner.is_connected() {' 'if inner.is_connected() && nucleus_pad(id.0) {'
+      - name: Build
+        working-directory: engine
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nvforever-4player
+          path: engine/target/release/nvforever.exe
