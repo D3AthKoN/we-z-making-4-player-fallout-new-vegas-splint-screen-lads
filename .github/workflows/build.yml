@@ -4,6 +4,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
+      - run: git config --system core.longpaths true
       - uses: actions/checkout@v4
         with:
           repository: LootJunkieAzza/NVForever
